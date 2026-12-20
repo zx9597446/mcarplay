@@ -1,6 +1,6 @@
 # mcarplay：CarWith 转无线 CarPlay 实施计划
 
-更新：2026-12-17。目标是在小米手机上取得 CarWith 的真实画面、声音和触控，再由 mcarplay 充当 CarPlay 手机端，连接支持无线 CarPlay 的车机。
+更新：2026-12-20。目标是在小米手机上取得 CarWith 的真实画面、声音和触控，再由 mcarplay 充当 CarPlay 手机端，连接支持无线 CarPlay 的车机。
 
 首版完成范围为：手机内手动发起连接、CarWith 画面、车机扬声器声音、车机触控回传。自动重连、车机麦克风、通话和语音上行不作为首版承诺。未在真实车机验证前，不声明任何车型“已适配”。
 
@@ -83,6 +83,11 @@ CarPlay 发送端、会话编排、兼容与几何层仍应保持独立。虚线
 阶段状态变化时先更新 #164，再同步本文件与架构文档；不得各自维护一套矛盾的 Phase 状态。
 
 ## 实施记录（倒序）
+
+- **12 月 20 日，发现阶段断网（G0）**。已绑定网络丢失时停止本轮发现，保留 `WIFI_LOST` 并撤下“已入网”的等待提示。
+  晚到端点和配对前重新核验绑定。standard JVM 3,393/3,393、过滤 remote 121/121、Python 诊断测试 44/44，
+  `spotlessCheck`、`lintStandardDebug`、`assembleStandardDebug` 通过。小米 14 的三轮失败时序和复测步骤见
+  [设备记录](docs/CARWITH-ENTRY-FINDINGS.md)。实际掉线原因与修复后重连待实车核对。
 
 - **12 月 17 日 test.5 候选（#279/#282/#283/#285/#294/#295/#296/#297/#298/#299/#300）：** post-test.4 修复与实验汇总：#283 不再在 `0x5702` 前抢发 `0x4E0E`（G0）；#279 更新检查绕开投屏 Wi-Fi、#282 Android 14+ local-only Wi-Fi 诊断；#287/#295 入网轮次与锁等待修复；#296/#297 音频静音边界淡化、同步包端口拒绝退避、诊断计数与强制 PCM 开关；#298 默认关闭 Shizuku 临时静默入网 + 三态 `InternetNetwork`；#299 强退后延迟清理旧会话；#300 移除欧拉 03 专用直连/异常提示；#285 SocketLease Stage A（默认关闭、未接线）、#294 退役 SessionShadow 双跑并收口公开可变字段（行为保持）。验证：standard JVM 3,309/3,309、过滤 remote 115/115、Python 136/136，`spotlessCheck`/`lintStandardDebug`/`assembleStandardDebug` 通过；L3 仍需按接收端/固件验证。
 
