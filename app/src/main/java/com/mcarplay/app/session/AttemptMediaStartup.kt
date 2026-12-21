@@ -140,19 +140,28 @@ internal class AttemptMediaStartup {
         val useDashboard = port.prepareVideoSource()
         port.wireEvents(attempt, prepared, useDashboard)
 
-        // 初始 SETUP 完成后先激活会话，再协商各条媒体流。
-        if (!client.record()) {
-            port.appendLog("AIRPLAY: RECORD 未确认——结束本轮，不启动视频或音频")
-            if (scope.isCurrent && port.isCurrentClient(client)) {
-                port.onRecordUnconfirmed()
+        val screenPolicy = client.receiverCompatibility()
+        val recordAfterStreamSetup = screenPolicy.recordAfterStreamSetup
+
+        // 默认顺序：初始 SETUP 完成后先激活会话，再协商各条媒体流。
+        // Magic-Car-Link 等盒子要求先 screen SETUP + dataPort (+ audio SETUP)，再发单次 RECORD。
+        if (!recordAfterStreamSetup) {
+            if (!client.record()) {
+                port.appendLog("AIRPLAY: RECORD 未确认——结束本轮，不启动视频或音频")
+                if (scope.isCurrent && port.isCurrentClient(client)) {
+                    port.onRecordUnconfirmed()
+                }
+                port.failMediaStartup(client, DiagnosticCode.SETUP_FAILED)
+                return false
             }
-            port.failMediaStartup(client, DiagnosticCode.SETUP_FAILED)
-            return false
         }
 
-        // 像 iPhone 一样请车机关蓝牙（真 iPhone 会话开始约 0.1 s 即发，早于屏幕流）
-        if (client.receiverCompatibility().releaseBluetoothAfterSetup) client.releaseReceiverBluetooth()
-        if (client.receiverCompatibility().autoRequestCarplayUi && !client.modes.phoneOwnsScreen) {
+        // 像 iPhone 一样请车机关蓝牙（真 iPhone 会话开始约 0.1 s 即发，早于屏幕流；
+        // Magic-Car-Link 等盒子需在 RECORD 200 后再发 disableBluetooth）
+        if (screenPolicy.releaseBluetoothAfterSetup && !recordAfterStreamSetup) {
+            client.releaseReceiverBluetooth()
+        }
+        if (screenPolicy.autoRequestCarplayUi && !client.modes.phoneOwnsScreen) {
             if (client.requestCarplayUi()) {
                 val request = client.modes.onUserRequestedUi(takeAudio = false)
                 if (request.allowed) {
@@ -160,7 +169,6 @@ internal class AttemptMediaStartup {
                 }
             }
         }
-        val screenPolicy = client.receiverCompatibility()
         // 资源声明（must）：真车对未声明资源的屏幕流 SETUP 直接 400
         client.assertModes(acknowledgeInitialScreenClaim = true)
         if (screenPolicy.repeatScreenModesDeclaration) {
@@ -208,6 +216,30 @@ internal class AttemptMediaStartup {
         if (!sessionVideoSender.openDataPort()) {
             port.failMediaStartup(client, DiagnosticCode.SETUP_FAILED)
             return false
+        }
+        var initialAudioAttempted = false
+        if (recordAfterStreamSetup) {
+            initialAudioAttempted = true
+            val audioStarted = port.startInitialAudio(client, sessionKey, host)
+            if (port.audioEnabled() &&
+                !audioStarted &&
+                !client.modes.audioClaimAwaitingReturn &&
+                client.modes.phoneOwnsAudio
+            ) {
+                port.reportAudioUnavailable()
+            }
+            port.appendLog("AIRPLAY: Magic-Car-Link 顺序——流与数据口就绪后发送单次 RECORD")
+            if (!client.record()) {
+                port.appendLog("AIRPLAY: RECORD 未确认——结束本轮，不启动视频或音频")
+                if (scope.isCurrent && port.isCurrentClient(client)) {
+                    port.onRecordUnconfirmed()
+                }
+                port.failMediaStartup(client, DiagnosticCode.SETUP_FAILED)
+                return false
+            }
+            if (screenPolicy.releaseBluetoothAfterSetup) {
+                client.releaseReceiverBluetooth()
+            }
         }
         val tunnel = client.runIapTunnel(sessionKey)
         tunnel?.onIapMessage = { frame ->
@@ -305,15 +337,17 @@ internal class AttemptMediaStartup {
 
         // 音频通道（可选）：SETUP type=100 → UDP RTP 推流。
         // 会话已激活（RECORD 完成）后再协商；失败不影响视频主链路。
-        val audioStarted = port.startInitialAudio(client, sessionKey, host)
-        // 主音频被车机约束占用时的“未启动”不是音频故障：不写结论码，
-        // 否则它会长期盖住后续真正需要的诊断（如屏幕暂停）。
-        if (port.audioEnabled() &&
-            !audioStarted &&
-            !client.modes.audioClaimAwaitingReturn &&
-            client.modes.phoneOwnsAudio
-        ) {
-            port.reportAudioUnavailable()
+        if (!initialAudioAttempted) {
+            val audioStarted = port.startInitialAudio(client, sessionKey, host)
+            // 主音频被车机约束占用时的“未启动”不是音频故障：不写结论码，
+            // 否则它会长期盖住后续真正需要的诊断（如屏幕暂停）。
+            if (port.audioEnabled() &&
+                !audioStarted &&
+                !client.modes.audioClaimAwaitingReturn &&
+                client.modes.phoneOwnsAudio
+            ) {
+                port.reportAudioUnavailable()
+            }
         }
         return true
     }

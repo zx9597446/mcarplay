@@ -260,6 +260,24 @@ class VirtualIap2Link(
     }
 
     /**
+     * 被动控制通道布防（Carlinkit / Magic-Car-Link 等无线盒子）：
+     * 不主动先发 DETECT，等盒端先送来首个 iAPSendMessage marker 后再在控制通道回显并进入协商。
+     */
+    @Volatile
+    private var passiveControlMode = false
+    private var lastPassiveMarkerEchoAtMs = 0L
+
+    fun armPassiveControl() {
+        synchronized(lock) {
+            begin()
+            passiveControlMode = true
+            if (mib3Armed) return
+            mib3Armed = true
+            log("IAPLINK: 被动控制通道布防（不先发 DETECT，等待盒端首包 iAPSendMessage）")
+        }
+    }
+
+    /**
      * 显式声明车机链路代际（布防前后均可，幂等）。代际现仅用于日志与未来分派，
      * marker 协商策略全代际统一（2026-10-23 二次定谳，见 [generation] 文档）。
      */
@@ -333,6 +351,14 @@ class VirtualIap2Link(
                 if (mib3Armed) {
                     mib3MarkerIgnores++
                     val now = nowMillis()
+                    if (passiveControlMode && !eventLinkArmed) {
+                        if (now - lastPassiveMarkerEchoAtMs >= 2_000L) {
+                            lastPassiveMarkerEchoAtMs = now
+                            sendControlIap(Iap2LinkEngine.MARKER)
+                            log("IAPLINK: 盒端 marker（#$mib3MarkerIgnores）→ 控制通道回显 DETECT")
+                        }
+                        if (mib3MarkerIgnores < EVENT_LINK_MARKER_THRESHOLD) return
+                    }
                     when (generation) {
                         // 2026-10-23 定谳：**所有代际都必须完成链路协商**。曾按「奥迪忽略
                         // marker」分派（0.1.16/0.1.17），被车主 0.1.17 日志证伪——车机 marker

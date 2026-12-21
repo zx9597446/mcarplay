@@ -147,6 +147,7 @@ internal class AttemptScreenPlanFactory(
                 // WinPlay/DiPlay 等软件接收端由 Policy 排除。
                 transcodeOnAspectMismatch =
                     client.receiverCompatibility().transcodeOnAspectMismatch && setup.displayFromInfo,
+                magicCarLinkCompat = client.receiverCompatibility().recordAfterStreamSetup,
                 hooks =
                     object : ScreenSenderHooks {
                         override fun onScreenOutputSuspended(suspended: Boolean) = port.onScreenOutputSuspended(suspended)

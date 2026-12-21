@@ -2,6 +2,10 @@ package com.mcarplay.app.airplay
 
 import java.io.IOException
 
+internal class PairingIdentityMismatchException(
+    message: String,
+) : IOException(message)
+
 internal class PairingRejectedException(
     val path: String,
     val state: Int,
@@ -48,6 +52,10 @@ internal class PairingHandshake(
                 if (error.errorCode != 2) throw error
                 onTrustInvalidated()
                 log("PAIRING: 已保存的信任被明确拒绝——换新连接重新注册一次")
+                reconnect()
+            } catch (error: PairingIdentityMismatchException) {
+                onTrustInvalidated()
+                log("PAIRING: 已保存的接收端身份/签名不符（${error.message}）——清除旧信任并换新连接重新配对")
                 reconnect()
             }
         }

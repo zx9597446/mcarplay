@@ -58,6 +58,10 @@ internal class StreamPipeline(
     @Volatile
     private var recovery: (() -> ScreenRecoveryResult)? = null
 
+    /** Magic-Car-Link 同会话屏幕流加密探测阶段（每次新会话重置为 0）。 */
+    @Volatile
+    private var magicCarLinkStage: Int = 0
+
     fun isFormalActive(): Boolean = formal?.isRunning == true
 
     fun currentFormalSession(): CarLifeSession? = formal
@@ -119,6 +123,29 @@ internal class StreamPipeline(
 
     fun clearRecovery() {
         recovery = null
+        magicCarLinkStage = 0
+        ports.currentClient()?.magicCarLinkCipherOverride = AirPlayClient.ScreenCipherMode.AUTO
+    }
+
+    private fun triggerMagicCarLinkStageSwitch(nextStage: Int) {
+        magicCarLinkStage = nextStage
+        val mode =
+            when (nextStage) {
+                1 -> AirPlayClient.ScreenCipherMode.AES_SESSION_KEY
+                2 -> AirPlayClient.ScreenCipherMode.AES_ZERO_KEY
+                3 -> AirPlayClient.ScreenCipherMode.PLAINTEXT
+                4 -> AirPlayClient.ScreenCipherMode.CHACHA_L31_INLINE
+                else -> AirPlayClient.ScreenCipherMode.AUTO
+            }
+        ports.currentClient()?.magicCarLinkCipherOverride = mode
+        val recover = recovery ?: return
+        Thread(
+            {
+                val result = recover()
+                ports.log("SCREEN: Magic-Car-Link 切换 stage=$nextStage($mode) 重建结果=$result")
+            },
+            "magic-carlink-stage-$nextStage",
+        ).apply { isDaemon = true }.start()
     }
 
     /**
@@ -161,6 +188,11 @@ internal class StreamPipeline(
                 },
                 transcodeOnGeometryMismatch = plan.transcodeOnGeometryMismatch,
                 transcodeOnAspectMismatch = plan.transcodeOnAspectMismatch,
+                magicCarLinkCompat = plan.magicCarLinkCompat,
+                streamConnectionId = screenInfo.streamConnectionId,
+                sessionKey = screenInfo.sessionKey,
+                magicCarLinkStage = if (plan.magicCarLinkCompat) magicCarLinkStage else 0,
+                onMagicCarLinkStreamRejected = null,
                 onEnded = {
                     if (sender === created) {
                         ports.currentClient()?.recordMediaStreamDisconnected("video_ended")
@@ -415,6 +447,7 @@ internal class ScreenSenderPlan(
     val hooks: ScreenSenderHooks,
     val transcodeOnGeometryMismatch: Boolean = false,
     val transcodeOnAspectMismatch: Boolean = false,
+    val magicCarLinkCompat: Boolean = false,
 )
 
 /**

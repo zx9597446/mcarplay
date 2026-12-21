@@ -76,6 +76,12 @@ class VideoSender(
     private val transcodeOnGeometryMismatch: Boolean = false,
     /** 自动宽高比转码：源画面明显宽于车机流时，首个源帧即启动手机端转码（由 Policy 门控）。 */
     private val transcodeOnAspectMismatch: Boolean = false,
+    /** Magic-Car-Link-1.00 (UC2W, AirPlay/210.81) 兼容模式：禁用 opcode=5 keepAlive、要帧重发 VideoConfig + 内联 SPS/PPS、并在持续 forceKeyFrame 时自动探测线格式。 */
+    private val magicCarLinkCompat: Boolean = false,
+    private val streamConnectionId: Long = 0L,
+    private val sessionKey: ByteArray? = null,
+    private val magicCarLinkStage: Int = 0,
+    private val onMagicCarLinkStreamRejected: ((Int) -> Unit)? = null,
     private val uptimeMs: () -> Long = { android.os.SystemClock.uptimeMillis() },
 ) {
     /**
@@ -964,6 +970,22 @@ class VideoSender(
             if (transcoder == null) return externalVideoSource.requestKeyFrame()
         }
         val codec = encoder ?: return false
+        if (magicCarLinkCompat && fromReceiver && configSent) {
+            if (encoderReprimePending.compareAndSet(false, true)) {
+                encoderReprimeRequestedAtMs = uptimeMs()
+            }
+            if (framesSent > 0L) {
+                val count = ++magicForceKeyFramesAfterFirst
+                if (count == 4 && magicCarLinkStage < 4 && magicStreamRestartDispatched.compareAndSet(false, true)) {
+                    val nextStage = magicCarLinkStage + 1
+                    log(
+                        "VIDEO: Magic-Car-Link stage=$magicCarLinkStage(${magicStageName(magicCarLinkStage)}) " +
+                            "连续 4 次 forceKeyFrame 未收敛 → 同会话重建屏幕流切换至 stage=$nextStage(${magicStageName(nextStage)})",
+                    )
+                    onMagicCarLinkStreamRejected?.invoke(nextStage)
+                }
+            }
+        }
         return try {
             val params = android.os.Bundle()
             params.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
@@ -1076,12 +1098,19 @@ class VideoSender(
             if (quiescing.get()) return
             // 快照：header、日志与「实际发送尺寸」回调必须用同一份尺寸（评审 P2）。
             val sent = canvasSize()
+            val body = avcC
+            val header = buildVideoConfigHeaderForCurrentStage(body.size, sent.width, sent.height)
             trackedWrite {
-                output.write(buildVideoConfigHeader(avcC.size, sent.width, sent.height))
-                output.write(avcC)
+                output.write(header)
+                output.write(body)
                 output.flush()
             }
-            log("VIDEO: 主屏输出恢复——重发 VideoConfig avcC=${avcC.size}B ${sent.width}x${sent.height}")
+            markNextFrameAfterConfig = true
+            cachedVideoConfig = body
+            log(
+                "VIDEO: 重发 VideoConfig avcC=${body.size}B ${sent.width}x${sent.height}" +
+                    if (magicCarLinkCompat) " [stage=$magicCarLinkStage:${magicStageName(magicCarLinkStage)} flags=0x%02x]".format(header[6].toInt() and 0xFF) else "",
+            )
             onVideoConfigSent?.invoke(sent.width, sent.height)
         }
     }
@@ -1398,8 +1427,15 @@ class VideoSender(
     private fun buildAvcC(
         rawSps: ByteArray,
         pps: ByteArray,
+        patchLevel: Boolean = true,
+        forceLevel31: Boolean = false,
     ): ByteArray {
-        val sps = patchSpsLevel(rawSps)
+        val sps =
+            when {
+                forceLevel31 -> forceSpsLevel31(rawSps)
+                patchLevel -> patchSpsLevel(rawSps)
+                else -> rawSps
+            }
         return ByteArrayOutputStream(11 + sps.size + pps.size)
             .apply {
                 write(1)
@@ -1456,7 +1492,7 @@ class VideoSender(
             if (transcoder != null || quiescing.get()) return@synchronized false
             val header =
                 buildHeader(
-                    OP_FRAME,
+                    if (magicCarLinkCompat && keyFrame) OP_FRAME_SYNC else OP_FRAME,
                     if (frameCipher is StreamFrameCipher.ChaCha) plain.size + TAG_SIZE else plain.size,
                 )
             val sealed =
@@ -1469,6 +1505,8 @@ class VideoSender(
                         aesStream?.applyKeystream(encrypted)
                         encrypted
                     }
+
+                    is StreamFrameCipher.Plaintext -> plain
                 }
             frameCounter++
             // 写入开始前取快照：写入期间或之后到达的源输入/编码器输出都会大于它
@@ -1529,10 +1567,23 @@ class VideoSender(
                             markEncoderOutput()
                             val sent =
                                 if (admitScreenFrame(keyFrame, passthrough = false)) {
-                                    if (keyFrame && encoderReprimePending.compareAndSet(true, false)) {
-                                        cachedVideoConfig?.let { resendVideoConfig(it) }
+                                    val reprimeHold =
+                                        if (magicCarLinkCompat && encoderReprimePending.get() && !keyFrame) {
+                                            val waited = uptimeMs() - encoderReprimeRequestedAtMs
+                                            waited < 1_500L
+                                        } else {
+                                            false
+                                        }
+                                    if (reprimeHold) {
+                                        0
+                                    } else {
+                                        if (encoderReprimePending.get() && (keyFrame || (magicCarLinkCompat && uptimeMs() - encoderReprimeRequestedAtMs >= 1_500L))) {
+                                            if (encoderReprimePending.compareAndSet(true, false)) {
+                                                cachedVideoConfig?.let { resendVideoConfig(it) }
+                                            }
+                                        }
+                                        sendVideoFrame(buffer, bufferInfo.size, keyFrame, output)
                                     }
-                                    sendVideoFrame(buffer, bufferInfo.size, keyFrame, output)
                                 } else {
                                     0
                                 }
@@ -1580,6 +1631,7 @@ class VideoSender(
 
     private fun maybeSendKeepAliveLocked(output: java.io.OutputStream) {
         if (!running.get() || quiescing.get()) return
+        if (magicCarLinkCompat && (!configSent || framesSent == 0L)) return
         val now = android.os.SystemClock.uptimeMillis()
         if (now - lastKeepAliveAt < KEEPALIVE_INTERVAL_MS) return
         val elapsedNanos = (now - lastKeepAliveAt).coerceAtLeast(1L) * 1_000_000.0
@@ -1623,29 +1675,34 @@ class VideoSender(
                 log("VIDEO: csd 缺少 SPS/PPS（${nalUnits.size} 个 NAL），跳过 config")
                 return
             }
-            val body = buildAvcC(rawSps, pps)
-            // 头部必须与 catplay `ScreenFrame::config` 一致，否则部分车机（Audi/DELPHI 实测：
-            // 连接与触摸都正常、车机屏全黑）会把后续加密帧按明文 NAL 解析 → 解码失败：
-            //  - small_param[1] |= ScreenFlag::Encrypted(0x04)：声明「视频帧是加密的」
-            //  - params[1] = (width, height) 两个 f32 LE：车机据此建立解码器画布
-            //  - params[0] 归零（catplay 的 config 不带 PTS；只有 VideoFrame 才写 params[0]）
-            // 旧实现三项都没写——DiPlay/WinPlay 只读 body、不校验头，所以测试台一直正常，
-            // 真车（Audi 4851）却黑屏（2026-10-19 用户日志）。
-            // 快照：header、日志与「实际发送尺寸」回调必须用同一份尺寸（评审 P2）。
+            cachedRawEncoderSps = rawSps.copyOf()
+            cachedRawEncoderPps = pps.copyOf()
+            val forceL31 = magicCarLinkCompat
+            val patchLevel = !forceL31
+            val body = buildAvcC(rawSps, pps, patchLevel = patchLevel, forceLevel31 = forceL31)
             val sent = canvasSize()
-            val header = buildVideoConfigHeader(body.size, sent.width, sent.height)
+            val configNtp = if (magicCarLinkCompat) TimingServer.ntpNanosNow() else 0L
+            val header = buildVideoConfigHeaderForCurrentStage(body.size, sent.width, sent.height, configNtp)
             trackedWrite {
                 output.write(header)
                 output.write(body)
                 output.flush()
             }
             configSent = true
+            markNextFrameAfterConfig = true
+            val effectiveSps =
+                when {
+                    forceL31 -> forceSpsLevel31(rawSps)
+                    patchLevel -> patchSpsLevel(rawSps)
+                    else -> rawSps
+                }
             log(
                 "VIDEO: ✓ VideoConfig 已发送 avcC=${body.size}B（SPS ${rawSps.size}B/PPS ${pps.size}B，" +
-                    "profile=${rawSps[1].toInt() and 0xFF} level=${rawSps[3].toInt() and 0xFF} " +
+                    "profile=${effectiveSps[1].toInt() and 0xFF} level=${effectiveSps[3].toInt() and 0xFF} " +
                     "flags=0x%02x ${sent.width}x${sent.height}）".format(header[6].toInt() and 0xFF) +
+                    (if (magicCarLinkCompat) " [stage=$magicCarLinkStage:${magicStageName(magicCarLinkStage)}]" else "") +
                     "\n  ↳ 头部前 24 字节=" + header.take(24).joinToString(" ") { "%02x".format(it) } +
-                    "\n  ↳ 参数集 ${PassthroughStreamStats.describeParameterSets(rawSps, pps)}",
+                    "\n  ↳ 参数集 ${PassthroughStreamStats.describeParameterSets(effectiveSps, pps)}",
             )
             cachedVideoConfig = body
             onVideoConfigSent?.invoke(sent.width, sent.height)
@@ -1666,15 +1723,26 @@ class VideoSender(
             }
             val annexB = ByteArray(size)
             buffer.get(annexB)
-            val nalUnits = splitAnnexB(annexB)
-            if (nalUnits.isEmpty()) return 0
+            val rawNalUnits = splitAnnexB(annexB)
+            if (rawNalUnits.isEmpty()) return 0
+            val forceL31 = magicCarLinkCompat
+            val patchLevel = !forceL31
+            val nalUnits = rawNalUnits
 
             // 关键帧内嵌的 SPS 同步打 level 补丁：车机会用帧内 SPS 更新解码器参数，
             // 只改 csd 不改帧内 SPS 的话，收到第一个关键帧就又变回低 level 了
-            val packed = ByteArrayOutputStream(size)
+            val packed = ByteArrayOutputStream(size + 64)
             for (nal in nalUnits) {
                 val out =
-                    if (nal.isNotEmpty() && (nal[0].toInt() and 0x1F) == 7) patchSpsLevel(nal) else nal
+                    if (nal.isNotEmpty() && (nal[0].toInt() and 0x1F) == 7) {
+                        when {
+                            forceL31 -> forceSpsLevel31(nal)
+                            patchLevel -> patchSpsLevel(nal)
+                            else -> nal
+                        }
+                    } else {
+                        nal
+                    }
                 packed.write((out.size ushr 24) and 0xFF)
                 packed.write((out.size ushr 16) and 0xFF)
                 packed.write((out.size ushr 8) and 0xFF)
@@ -1688,22 +1756,42 @@ class VideoSender(
             //  - AES-128-CTR：无 tag、不改长度，密钥流跨帧连续。
             // keepAlive/config 帧在两种模式下都不加密。头只能构造一次——ChaCha 的 AAD
             // 必须是最终发出的那 128 字节（重复构造会带不同时间戳，对端解密必然失败）。
-            val header =
-                buildHeader(
-                    OP_FRAME,
-                    if (frameCipher is StreamFrameCipher.ChaCha) plain.size + TAG_SIZE else plain.size,
-                )
+            val frameNtp = TimingServer.ntpNanosNow()
+            if (magicCarLinkCompat && keyFrame) {
+                val cfgBody = cachedVideoConfig
+                if (cfgBody != null && !markNextFrameAfterConfig) {
+                    val sent = canvasSize()
+                    val cfgHeader = buildVideoConfigHeaderForCurrentStage(cfgBody.size, sent.width, sent.height, frameNtp)
+                    trackedWrite {
+                        output.write(cfgHeader)
+                        output.write(cfgBody)
+                        output.flush()
+                    }
+                }
+                markNextFrameAfterConfig = false
+            }
+            val declaredLen =
+                if (frameCipher is StreamFrameCipher.ChaCha) plain.size + TAG_SIZE else plain.size
+            val frameOpcode = if (magicCarLinkCompat && keyFrame) OP_FRAME_SYNC else OP_FRAME
+            val header = buildHeader(frameOpcode, declaredLen, frameNtp)
             val sealed =
                 when (val cipher = frameCipher) {
-                    is StreamFrameCipher.ChaCha ->
-                        AirPlayCrypto.chachaSeal(cipher.key, AirPlayCrypto.nonce64(frameCounter), plain, header)
+                    is StreamFrameCipher.ChaCha -> {
+                        val out = AirPlayCrypto.chachaSeal(cipher.key, AirPlayCrypto.nonce64(frameCounter), plain, header)
+                        frameCounter++
+                        out
+                    }
                     is StreamFrameCipher.AesCtr -> {
                         val encrypted = plain.copyOf()
                         aesStream?.applyKeystream(encrypted)
+                        frameCounter++
                         encrypted
                     }
+                    is StreamFrameCipher.Plaintext -> {
+                        frameCounter++
+                        plain
+                    }
                 }
-            frameCounter++
             // 写入开始前取快照：写入期间或之后到达的源输入/编码器输出都会大于它
             val sourceSeqBeforeWrite = sourceInputSeq.get()
             val encoderSeqBeforeWrite = encoderOutputSeq.get()
@@ -1726,18 +1814,69 @@ class VideoSender(
             plain.size
         }
 
-    /** 128 字节消息头：u32LE body 长度、opcode、NTP 32.32 LE 时间戳，其余为零。 */
+    private var cachedRawEncoderSps: ByteArray? = null
+    private var cachedRawEncoderPps: ByteArray? = null
+
+    @Volatile
+    private var encoderReprimeRequestedAtMs: Long = 0L
+    private var magicForceKeyFramesAfterFirst: Int = 0
+    private val magicStreamRestartDispatched = AtomicBoolean(false)
+    private var markNextFrameAfterConfig: Boolean = false
+
+    private fun forceSpsLevel31(sps: ByteArray): ByteArray {
+        if (sps.size < 4) return sps
+        if ((sps[3].toInt() and 0xFF) == 31) return sps
+        return sps.copyOf().also { it[3] = 31.toByte() }
+    }
+
+    private fun magicStageName(stage: Int): String =
+        when (stage) {
+            0 -> "CHACHA_ET32_L40"
+            1 -> "AES_SESSION_KEY"
+            2 -> "AES_ZERO_KEY"
+            3 -> "PLAINTEXT_FLAGS00"
+            else -> "CHACHA_L31_INLINE_SPS"
+        }
+
+    private fun buildVideoConfigHeaderForCurrentStage(
+        bodySize: Int,
+        width: Int,
+        height: Int,
+        ntpNanos: Long = 0L,
+    ): ByteArray {
+        val header = buildVideoConfigHeader(bodySize, width, height)
+        if (frameCipher is StreamFrameCipher.Plaintext) {
+            header[6] = 0x00.toByte()
+        } else if (magicCarLinkCompat) {
+            // 真 iPhone -> UC2W (AirPlay/210.81) 实测抓包对齐：
+            // flags = 0x0116, hdr[8..15] = NTP ts, hdr[16..23]/[40..47]/[56..63] = (w, h) f32 LE
+            header[6] = 0x16.toByte()
+            header[7] = 0x01.toByte()
+            if (ntpNanos != 0L) {
+                writeFrameTimestamp(header, ntpNanos)
+            }
+            writeLittleEndianFloat(header, 40, width.toFloat())
+            writeLittleEndianFloat(header, 44, height.toFloat())
+            writeLittleEndianFloat(header, 56, width.toFloat())
+            writeLittleEndianFloat(header, 60, height.toFloat())
+        }
+        return header
+    }
+
+    /** 128 字节消息头：u32LE body 长度、u16LE opcode、NTP 32.32 LE 时间戳，其余为零。 */
     private fun buildHeader(
         opcode: Int,
         bodyLength: Int,
+        ntpNanos: Long = TimingServer.ntpNanosNow(),
     ): ByteArray {
         val header = ByteArray(HEADER_LEN)
         header[0] = (bodyLength and 0xFF).toByte()
         header[1] = ((bodyLength ushr 8) and 0xFF).toByte()
         header[2] = ((bodyLength ushr 16) and 0xFF).toByte()
         header[3] = ((bodyLength ushr 24) and 0xFF).toByte()
-        header[4] = opcode.toByte()
-        writeFrameTimestamp(header, TimingServer.ntpNanosNow())
+        header[4] = (opcode and 0xFF).toByte()
+        header[5] = ((opcode ushr 8) and 0xFF).toByte()
+        writeFrameTimestamp(header, ntpNanos)
         return header
     }
 
@@ -1773,6 +1912,7 @@ class VideoSender(
 
         private const val HEADER_LEN = 128
         private const val OP_FRAME = 0
+        private const val OP_FRAME_SYNC = 0x1000
         private const val OP_CONFIG = 1
         private const val OP_KEEP_ALIVE = 2
         private const val OP_KEEP_ALIVE_WITH_BODY = 5

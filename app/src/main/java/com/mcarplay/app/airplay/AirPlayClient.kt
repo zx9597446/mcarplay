@@ -1410,6 +1410,7 @@ class AirPlayClient(
             } else {
                 null
             }
+        val tryEt32 = false
         val body =
             buildSessionSetupBody(
                 deviceId,
@@ -1418,6 +1419,7 @@ class AirPlayClient(
                 macAddress = wifiMac?.mac ?: PLACEHOLDER_WIFI_MAC,
                 includeMainBuffered = policy.offerMainBufferedAudio,
                 includeHevc = policy.offerHevc,
+                includeEt32 = tryEt32,
             )
         if (!policy.offerMainBufferedAudio) {
             log("AIRPLAY: 不提议 mainBuffered（本端仅实现 UDP type100/101 音频，未实现 type103 缓冲音频）")
@@ -1427,9 +1429,9 @@ class AirPlayClient(
         }
         log(
             "AIRPLAY: 初始 SETUP body=${body.size}B timingPort=${timingServer.port} " +
-                "deviceID=$deviceId 加密=${if (cipher != null) "是" else "否（et=NONE）"}",
+                "deviceID=$deviceId 加密=${if (cipher != null) (if (tryEt32) "是(et=32)" else "是") else "否（et=NONE）"}",
         )
-        val (statusLine, responseBody) =
+        var (statusLine, responseBody) =
             try {
                 // 请求 URI 用相对路径 `/setup`（catplay AirPlayRtspClient::initial_setup 同款）：
                 // 部分老固件（210.81 时代）只认相对 URI，发绝对 `rtsp://host:port/` 会 404/400。
@@ -1450,6 +1452,34 @@ class AirPlayClient(
                 log("AIRPLAY: SETUP 失败 - ${error.message}")
                 return null
             }
+        if (!statusLine.contains("200") && tryEt32) {
+            log("AIRPLAY: 初始 SETUP(et=32) 被拒 [$statusLine]——回退不带 et 重试")
+            val fallbackBody =
+                buildSessionSetupBody(
+                    deviceId,
+                    timingServer.port,
+                    encrypted = true,
+                    macAddress = wifiMac?.mac ?: PLACEHOLDER_WIFI_MAC,
+                    includeMainBuffered = policy.offerMainBufferedAudio,
+                    includeHevc = policy.offerHevc,
+                    includeEt32 = false,
+                )
+            val retry =
+                try {
+                    request(
+                        "SETUP",
+                        "/setup",
+                        fallbackBody,
+                        contentType = "application/x-apple-binary-plist",
+                    )
+                } catch (error: IOException) {
+                    initialSetupWritten.set(false)
+                    log("AIRPLAY: SETUP 回退失败 - ${error.message}")
+                    return null
+                }
+            statusLine = retry.first
+            responseBody = retry.second
+        }
         if (!statusLine.contains("200")) {
             initialSetupWritten.set(false)
             log("AIRPLAY: SETUP 应答 [$statusLine]（自报 deviceID=$deviceId）")
@@ -1839,6 +1869,7 @@ class AirPlayClient(
         val dataPort: Int,
         /** 帧加密方式：ChaCha20（已配对）或 AES-128-CTR（未配对会话）。 */
         val cipher: StreamFrameCipher,
+        val sessionKey: ByteArray? = null,
     )
 
     /**
@@ -2262,6 +2293,13 @@ class AirPlayClient(
     private fun armMib3VirtualLink() {
         if (cipher == null) return
         if (iapTunnel != null) return // DiPlay 隧道形态：不需要（也不该）布防
+        if (receiverCompatibility().skipControlIapDetect) {
+            val generation = linkGeneration ?: ReceiverProfile.LinkGeneration.EVENT_LINK
+            obtainIapLink().setGeneration(generation)
+            obtainIapLink().armPassiveControl()
+            mib3LinkArmed = true
+            return
+        }
         val generation = linkGeneration ?: ReceiverProfile.LinkGeneration.EVENT_LINK
         obtainIapLink().setGeneration(generation)
         obtainIapLink().armMib3()
@@ -2915,7 +2953,8 @@ class AirPlayClient(
         displayUuid: String? = null,
     ): ScreenStreamInfo? {
         val epoch = connectionEpoch
-        if (!recordAccepted || !isSessionAlive(epoch)) return null
+        val allowBeforeRecord = receiverCompatibility().recordAfterStreamSetup && sessionSetupAccepted
+        if ((!recordAccepted && !allowBeforeRecord) || !isSessionAlive(epoch)) return null
         // 对照 catplay（真车验证）：streamConnectionID = 随机 u64（+1 保证非零）
         val connectionId = java.security.SecureRandom().nextLong() and Long.MAX_VALUE or 1L
         val streamUuid =
@@ -2989,22 +3028,48 @@ class AirPlayClient(
             log("AIRPLAY: 主屏流被拒绝（streams=$streams）")
             return null
         }
+        val cipherMode = magicCarLinkCipherOverride
         val cipher =
-            if (sessionKey != null) {
-                StreamFrameCipher.ChaCha(AirPlayStreamKeys.chachaStreamKey(sessionKey, connectionId))
-            } else {
-                val (key, iv) = AirPlayStreamKeys.aesStreamKeys(AirPlayStreamKeys.ZERO_SESSION_KEY, connectionId)
-                StreamFrameCipher.AesCtr(key, iv)
+            when (cipherMode) {
+                ScreenCipherMode.AES_SESSION_KEY -> {
+                    val aesSeed =
+                        sessionKey?.takeIf { it.size >= 16 }?.copyOfRange(0, 16)
+                            ?: AirPlayStreamKeys.ZERO_SESSION_KEY
+                    val (key, iv) = AirPlayStreamKeys.aesStreamKeys(aesSeed, connectionId)
+                    StreamFrameCipher.AesCtr(key, iv)
+                }
+                ScreenCipherMode.AES_ZERO_KEY -> {
+                    val (key, iv) = AirPlayStreamKeys.aesStreamKeys(AirPlayStreamKeys.ZERO_SESSION_KEY, connectionId)
+                    StreamFrameCipher.AesCtr(key, iv)
+                }
+                ScreenCipherMode.PLAINTEXT -> StreamFrameCipher.Plaintext
+                ScreenCipherMode.AUTO,
+                ScreenCipherMode.CHACHA_L31_INLINE,
+                ->
+                    if (sessionKey != null) {
+                        StreamFrameCipher.ChaCha(AirPlayStreamKeys.chachaStreamKey(sessionKey, connectionId))
+                    } else {
+                        val (key, iv) = AirPlayStreamKeys.aesStreamKeys(AirPlayStreamKeys.ZERO_SESSION_KEY, connectionId)
+                        StreamFrameCipher.AesCtr(key, iv)
+                    }
+            }
+        val cipherLabel =
+            when {
+                cipherMode == ScreenCipherMode.AES_SESSION_KEY -> "AES-128-CTR(sessionKey)"
+                cipherMode == ScreenCipherMode.AES_ZERO_KEY -> "AES-128-CTR(zeroKey)"
+                cipherMode == ScreenCipherMode.PLAINTEXT -> "Plaintext(flags=0x00)"
+                cipherMode == ScreenCipherMode.CHACHA_L31_INLINE -> "ChaCha20(L31+inlineSPS)"
+                cipher is StreamFrameCipher.ChaCha -> "ChaCha20"
+                else -> "AES-128-CTR（未配对会话）"
             }
         log(
-            "AIRPLAY: ✓ 主屏流协商成功 dataPort=$dataPort connId=$connectionId " +
-                "加密=${if (cipher is StreamFrameCipher.ChaCha) "ChaCha20" else "AES-128-CTR（未配对会话）"}",
+            "AIRPLAY: ✓ 主屏流协商成功 dataPort=$dataPort connId=$connectionId 加密=$cipherLabel",
         )
         // MIB3：屏幕流 SETUP 200 拿到 dataPort 后，真机此时在控制通道发 detect（Frida
         // 时序：screen SETUP → phone detect on control → HU SYN on control）。见 armMib3VirtualLink。
         armMib3VirtualLink()
         screenStreamUuid = streamUuid
-        return ScreenStreamInfo(connectionId, dataPort, cipher)
+        return ScreenStreamInfo(connectionId, dataPort, cipher, sessionKey)
     }
 
     fun teardownScreenStream(): Boolean {
@@ -3848,6 +3913,17 @@ class AirPlayClient(
      * 构造会话级 SETUP 报文体（拆出来是为了单测：deviceID 一旦退回写死假值，
      * WinPlay 这类按设备过滤的接收端会直接 403，且现象是 45 秒后才断开）。
      */
+    enum class ScreenCipherMode {
+        AUTO,
+        AES_SESSION_KEY,
+        AES_ZERO_KEY,
+        PLAINTEXT,
+        CHACHA_L31_INLINE,
+    }
+
+    @Volatile
+    var magicCarLinkCipherOverride: ScreenCipherMode = ScreenCipherMode.AUTO
+
     internal fun buildSessionSetupBody(
         deviceId: String,
         timingPort: Int,
@@ -3859,6 +3935,8 @@ class AirPlayClient(
         includeMainBuffered: Boolean = true,
         /** false = 不提议 `hevc`：本端只发送 H.264；默认关闭，避免能力声明与编码器不一致。 */
         includeHevc: Boolean = false,
+        /** true = 加密会话显式带 `et=32`（ChaCha20-Poly1305），适配 AirPlay/210.81 接收端。 */
+        includeEt32: Boolean = false,
     ): ByteArray {
         val features =
             CONTROLLER_FEATURES
@@ -3895,6 +3973,8 @@ class AirPlayClient(
             // AirPlayEncryptionType::NONE = 1<<0（catplay 未走 /pair-setup 时的降级值）。
             // 缺这个键时严格接收端可能把会话当成「加密但无密钥」而拒绝。
             fields["et"] = 1L
+        } else if (includeEt32) {
+            fields["et"] = 32L
         }
         return BinaryPlist.encode(fields)
     }

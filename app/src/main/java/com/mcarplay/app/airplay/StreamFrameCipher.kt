@@ -24,6 +24,9 @@ sealed class StreamFrameCipher {
         val key: ByteArray,
         val iv: ByteArray,
     ) : StreamFrameCipher()
+
+    /** 明文视频帧（不加密、VideoConfig flags=0x00），用于老旧适配器兼容探测。 */
+    object Plaintext : StreamFrameCipher()
 }
 
 object AirPlayStreamKeys {

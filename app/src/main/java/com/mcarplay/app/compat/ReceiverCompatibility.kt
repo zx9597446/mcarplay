@@ -138,6 +138,11 @@ object ReceiverCompatibility {
          * `MERCEDES_MB_E` 跳过；其它接收端（奥迪等）继续靠该命令武装触摸。
          */
         val skipScreenHidArming: Boolean = false,
+        /**
+         * 屏幕 SETUP 后不在控制通道主动发送 MIB3 iAP2 DETECT（等待接收端先发 iAPSendMessage）。
+         * Carlinkit / Magic-Car-Link 等无线盒子走 receive-driven Wi-Fi iAP2 隧道，手机先发会导致状态机异常或断链。
+         */
+        val skipControlIapDetect: Boolean = false,
         val rebuildScreenOnResourceReturn: Boolean = false,
         /**
          * 回屏策略（原帕萨特「回主界面再进」实验）。只由用户在主页「车型适配」**手动**选择大众时经
@@ -180,6 +185,11 @@ object ReceiverCompatibility {
          * `forceKeyFrame` 且停在白屏占位层。仅对该身份启用单变量验证，未实车复测前不影响其他车机。
          */
         val transcodeFromStart: Boolean = false,
+        /**
+         * 接收端要求先完成屏幕（与可选音频）流 SETUP 并连通数据口，最后再发单次 RECORD 激活会话
+         * （如 Magic-Car-Link / JYBOX 盒子：screen SETUP → dataPort → audio SETUP → RECORD → video）。
+         */
+        val recordAfterStreamSetup: Boolean = false,
         /**
          * 实验开关（默认关）：当本轮拿到车机合法主屏几何（`displayFromInfo=true`），但 CarWith 实际输出的
          * SPS 尺寸与车机流尺寸不符时，不等待 `forceKeyFrame` 风暴，首个源帧即启动手机端转码。
@@ -261,6 +271,7 @@ object ReceiverCompatibility {
                     offerHevc = false,
                     repeatScreenModesDeclaration = false,
                     skipScreenHidArming = false,
+                    skipControlIapDetect = false,
                     rebuildScreenOnResourceReturn = false,
                     iap2InitialMaxOutgoing = Iap2LinkEngine.DEFAULT_MAX_OUTGOING,
                     waitForIap2PeerMarker = false,
@@ -505,6 +516,7 @@ object ReceiverCompatibility {
                 normalize(signals.srcvers) == "490.0"
         // 大众车机型号自报 VWxxxx（ID7 VW4131、帕萨特 2025 VW4211），厂商字段并不统一（帕萨特报 Toppower）
         val normalizedModel = normalize(signals.model)
+        val magicCarLink = normalizedModel.startsWith("magic-car-link")
         val vwStreamingInvite = VW_MODEL.matches(normalizedModel)
         val legacyMfi20First =
             LEGACY_MFI_20_FIRST_MARKERS.any { it in normalizeIdentity(signals) } ||
@@ -532,6 +544,8 @@ object ReceiverCompatibility {
                 if (bicvGseEv3) add("bicv.gse-ev3.475.8.3.auto-request-ui")
                 if (roewe490) add("saic.roewe.490.0.transcode-from-start")
                 if (roewe490) add("saic.roewe.490.0.no-screen-rebuild")
+                if (magicCarLink) add("magic-car-link.record-after-stream-setup")
+                if (magicCarLink) add("magic-car-link.adapter-protocol")
                 if (transcodeOnGeometryMismatch) add("compat.transcode-on-geometry-mismatch")
             }
         return Policy(
@@ -543,9 +557,11 @@ object ReceiverCompatibility {
             requiresRealBluetoothIdentity = winPlayHandoff,
             memoryKey = memoryKey(signals, mediaCapabilities, receiverInstance),
             rules = rules,
-            releaseBluetoothAfterSetup = cheryReleasesBluetooth,
-            reportWifiMacInSetup = chery,
-            skipIapTunnel = chery,
+            releaseBluetoothAfterSetup = cheryReleasesBluetooth || magicCarLink,
+            reportWifiMacInSetup = chery || magicCarLink,
+            skipIapTunnel = chery || magicCarLink,
+            skipScreenHidArming = magicCarLink,
+            skipControlIapDetect = magicCarLink,
             sendAppleClientHeaders = chery,
             iphoneAuthSequence = chery,
             pinnedMfiChallengeLength = if (chery) 32 else null,
@@ -558,7 +574,8 @@ object ReceiverCompatibility {
             // 本轮 /info displays[0] 的合法几何门控（CarWithVideoNegotiation）。
             preferVehicleResolution = true,
             autoRequestCarplayUi = bicvGseEv3,
-            transcodeFromStart = roewe490,
+            transcodeFromStart = roewe490 || magicCarLink,
+            recordAfterStreamSetup = magicCarLink,
             transcodeOnGeometryMismatch = transcodeOnGeometryMismatch,
             // 软件接收端可自行缩放，自动宽高比转码只对硬件车机默认开启。
             transcodeOnAspectMismatch = !winPlay && !diPlay,
